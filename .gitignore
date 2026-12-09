@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build_new/
+dist_new/
+_shot*.png
+_desktop.png
+*.spec
