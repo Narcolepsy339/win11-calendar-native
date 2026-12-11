@@ -6,6 +6,8 @@ Win11 Calendar — 原生透明无边框桌面日历
 """
 import os, sys, json, time, base64, subprocess, threading, urllib.request, traceback, random
 from datetime import datetime, timedelta, date
+from functools import lru_cache
+import winreg
 
 from PyQt5.QtCore import (Qt, QTimer, QPoint, QPointF, QRect, QRectF, QSize, pyqtSignal,
                           QThread, QObject)
@@ -41,6 +43,37 @@ def log(msg):
             f.write('[%s] %s\n' % (datetime.now().strftime('%H:%M:%S'), msg))
     except Exception:
         pass
+
+# ---------------- 开机自启（当前用户 Run 项） ----------------
+AUTO_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+AUTO_NAME = 'Win11Calendar'
+
+def autostart_command():
+    exe = sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(sys.argv[0])
+    return '"%s"' % exe
+
+def is_autostart():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTO_KEY, 0, winreg.KEY_READ) as k:
+            value, _ = winreg.QueryValueEx(k, AUTO_NAME)
+            return bool(value)
+    except OSError:
+        return False
+
+def set_autostart(enabled, command=None):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTO_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, AUTO_NAME, 0, winreg.REG_SZ, command or autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTO_NAME)
+                except OSError:
+                    pass
+        return True
+    except Exception as e:
+        log('autostart ' + str(e))
+        return False
 
 def read_json(path, default):
     try:
@@ -169,6 +202,11 @@ def lunar_text(dt, full=False):
         return '元旦' if v == '元旦节' else v
     except Exception:
         return ''
+
+@lru_cache(maxsize=4096)
+def lunar_cached(y, m, d, full=False):
+    """农历计算缓存：翻月份时避免对同一天反复计算。"""
+    return lunar_text(datetime(y, m, d), full)
 
 # ---------------- 原生提醒（WinRT toast） ----------------
 PS_TOAST = r'''
@@ -441,6 +479,8 @@ class SettingsPopup(QWidget):
         sep = QFrame(); sep.setObjectName('popSep'); sep.setFrameShape(QFrame.HLine); bl.addWidget(sep)
         self.btnTop = QPushButton(); self.btnTop.setObjectName('popBtn')
         self.btnTop.clicked.connect(self.win.toggle_topmost); bl.addWidget(self.btnTop)
+        self.btnAuto = QPushButton(); self.btnAuto.setObjectName('popBtn')
+        self.btnAuto.clicked.connect(self.win.toggle_autostart); bl.addWidget(self.btnAuto)
         btnTest = QPushButton('测试提醒'); btnTest.setObjectName('popBtn')
         btnTest.clicked.connect(lambda: threading.Thread(target=send_toast,
                                 args=('日历提醒测试', '这是一条测试通知'), daemon=True).start())
@@ -459,6 +499,10 @@ class SettingsPopup(QWidget):
                             'QPushButton#swatch:hover{margin:1px;}' % (c, border))
         self.btnMode.setText('深色模式' if not th['dark'] else '浅色模式')
         self.btnTop.setText('取消置顶' if self.win.topmost else '置顶悬浮')
+        if getattr(self.win, '_auto_fail', False):
+            self.btnAuto.setText('自启设置失败')
+        else:
+            self.btnAuto.setText('开机自启：已开启' if is_autostart() else '开机自启：已关闭')
         self.spinAdv.blockSignals(True); self.spinAdv.setValue(self.win.advance); self.spinAdv.blockSignals(False)
         st = holiday_store()
         ys = sorted((st.get('years') or {}).keys())
@@ -469,10 +513,17 @@ class SettingsPopup(QWidget):
 
 # ---------------- 主窗口 ----------------
 class CalendarWindow(QWidget):
+    # 节假日更新在后台线程完成，完成后由信号切回界面线程刷新
+    holidayUpdated = pyqtSignal()
+    holManualDone = pyqtSignal(bool)
+
     def __init__(self):
         super().__init__()
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedSize(WIN_W, WIN_H)
+        self._hol_thread = None
+        self.holidayUpdated.connect(self._on_holiday_updated)
+        self.holManualDone.connect(self._on_manual_holiday_done)
 
         s = read_json(SETTINGS_FILE, {}) or {}
         self.mode = s.get('mode', 'light')
@@ -736,7 +787,7 @@ class CalendarWindow(QWidget):
             cell.out = (d.month != c.month)
             cell.today = (k == today_key)
             cell.sel = (k == self.selected)
-            sub = lunar_text(datetime(d.year, d.month, d.day))
+            sub = lunar_cached(d.year, d.month, d.day)
             kind = ''
             info = self._holiday_info(k)
             if info and not cell.out:
@@ -750,7 +801,7 @@ class CalendarWindow(QWidget):
             cell.update()
         sd = parse_key(self.selected)
         self.headDate.setText('%d月%d日, 星期%s' % (sd.month, sd.day, '一二三四五六日'[sd.weekday()]))
-        self.headLunar.setText(lunar_text(datetime(sd.year, sd.month, sd.day), True))
+        self.headLunar.setText(lunar_cached(sd.year, sd.month, sd.day, True))
 
     def _render_agenda(self):
         k = self.selected
@@ -815,7 +866,10 @@ class CalendarWindow(QWidget):
         if m > 12: y, m = y + 1, 1
         self.cursor = date(y, m, 1)
         self._render_month()
-        self._holiday_auto(years=[y, y + 1])
+        # 有本地数据就直接显示；缺失年份才在后台补拉，点击不再等待网络
+        have = (holiday_store().get('years') or {}).keys()
+        if str(y) not in have:
+            self._holiday_auto(years=[y, y + 1])
 
     def go_today(self):
         self.cursor = date.today(); self.selected = key_of(date.today())
@@ -880,6 +934,10 @@ class CalendarWindow(QWidget):
             self.raise_()
         self.popup.refresh()
 
+    def toggle_autostart(self):
+        self._auto_fail = not set_autostart(not is_autostart())
+        self.popup.refresh()
+
     def toggle_settings(self):
         if self.popup.isVisible():
             self.popup.hide(); return
@@ -893,32 +951,61 @@ class CalendarWindow(QWidget):
     def manual_holiday_refresh(self):
         self.btnHol.setText('更新中…'); self.btnHol.setEnabled(False)
         def work():
-            ok = refresh_holidays()
-            self.holidays = holiday_store()
-            self.holStatus.setText(('已更新 · ' if ok else '失败，保留本地 · ') +
-                                   ', '.join(sorted((self.holidays.get('years') or {}).keys())))
-            self.btnHol.setText('立即更新'); self.btnHol.setEnabled(True)
-            self._render_all()
+            try:
+                ok = refresh_holidays()
+                self.holidays = holiday_store()
+            except Exception as e:
+                log('holiday manual ' + str(e))
+                ok = False
+            self.holManualDone.emit(ok)  # 界面控件只由主线程更新
         threading.Thread(target=work, daemon=True).start()
 
-    def _holiday_auto(self, years=None):
+    def _on_manual_holiday_done(self, ok):
+        self.holStatus.setText(('已更新 · ' if ok else '失败，保留本地 · ') +
+                               ', '.join(sorted((self.holidays.get('years') or {}).keys())))
+        self.btnHol.setText('立即更新'); self.btnHol.setEnabled(True)
+        self._render_all()
+
+    def _holiday_auto(self, years=None, force=False):
+        """只做本地判断；网络请求交给后台线程，避免卡住界面。"""
         try:
             st = holiday_store()
-            stale = True
-            up = st.get('updatedAt')
-            if up:
-                try:
-                    stale = (datetime.now() - datetime.strptime(str(up)[:19], '%Y-%m-%dT%H:%M:%S')).days >= 180
-                except Exception:
-                    stale = True
-            if not stale and not years:
+            have = set((st.get('years') or {}).keys())
+            if years:
+                ys = [str(y) for y in years]
+                if not force and all(y in have for y in ys):
+                    return
+            else:
+                up = st.get('updatedAt')
+                fresh = False
+                if up:
+                    try:
+                        fresh = (datetime.now() - datetime.strptime(str(up)[:19], '%Y-%m-%dT%H:%M:%S')).days < 180
+                    except Exception:
+                        pass
+                if fresh and not force:
+                    return
+                y = date.today().year
+                ys = [str(y), str(y + 1)]
+            if self._hol_thread and self._hol_thread.is_alive():
                 return
-            ys = years or [date.today().year, date.today().year + 1]
-            if refresh_holidays(ys):
-                self.holidays = holiday_store()
-                self._render_all()
+            def work():
+                try:
+                    if refresh_holidays(ys):
+                        self.holidays = holiday_store()
+                        self.holidayUpdated.emit()
+                except Exception as e:
+                    log('holiday worker ' + str(e))
+            self._hol_thread = threading.Thread(target=work, daemon=True)
+            self._hol_thread.start()
         except Exception as e:
             log('holiday auto ' + str(e))
+
+    def _on_holiday_updated(self):
+        self.holidays = holiday_store()
+        self._render_all()
+        if hasattr(self, 'popup') and self.popup.isVisible():
+            self.popup.refresh()
 
     def fire_due(self):
         try:
